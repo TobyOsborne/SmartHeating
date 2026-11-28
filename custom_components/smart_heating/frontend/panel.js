@@ -3,6 +3,13 @@ const TABS = [
   ["now", "Now"], ["profiles", "Profiles"], ["zones", "Zones"],
   ["radiators", "Radiators"], ["learning", "Learning"], ["costs", "Costs & flow"], ["settings", "Settings"],
 ];
+// A plain select, not <input type="time">: the native time picker crashes the macOS companion app.
+const SUMMARY_TIMES = (cur) => {
+  const times = [];
+  for (let m = 0; m < 24 * 60; m += 30) times.push(`${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
+  if (!times.includes(cur)) times.push(cur);
+  return times.map((t) => `<option ${t === cur ? "selected" : ""}>${t}</option>`).join("");
+};
 const MODES = [["auto", "Auto"], ["manual", "Manual"], ["off", "Off"]];
 const SPARE = [
   ["primary_only", "Primary only", "Only the primary zone's radiators open"],
@@ -491,7 +498,7 @@ class SmartHeatingPanel extends HTMLElement {
       <section class="card"><h2>Notifications</h2>
         <label class="inline"><input type="checkbox" data-f="settings.notify_boiler" ${s.notify_boiler ? "checked" : ""}> Notify me when the boiler turns on or off</label>
         <p class="hint">Each notification says why, how long that run lasted and the boiler's total time today. They replace each other on your phone rather than piling up.</p>
-        <label class="inline"><input type="checkbox" data-f="settings.notify_daily_summary" ${s.notify_daily_summary ? "checked" : ""}> Send a daily summary at <input id="s-sumt" type="time" data-f="settings.daily_summary_time" value="${esc(s.daily_summary_time || "21:00")}"></label>
+        <label class="inline"><input type="checkbox" data-f="settings.notify_daily_summary" ${s.notify_daily_summary ? "checked" : ""}> Send a daily summary at <select id="s-sumt" data-f="settings.daily_summary_time">${SUMMARY_TIMES(s.daily_summary_time || "21:00")}</select></label>
         <p class="hint">Boiler time and number of runs today, the estimated cost, and tomorrow's forecast.</p></section>
       <section class="card"><h2>Sensors</h2><div class="grid">
         <label>Outdoor temperature <input id="s-out" list="temps" data-f="settings.outdoor_sensor" value="${esc(s.outdoor_sensor)}"></label>
