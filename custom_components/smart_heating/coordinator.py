@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.const import ATTR_ENTITY_ID, STATE_ON
@@ -41,7 +41,7 @@ from .const import (
 )
 from .sensors import ReadingFilter
 from .controller import WindowDetector, radiator_output_w, tick
-from .energy import EnergyLedger, suggest_flow
+from .energy import EnergyLedger, complete_days, suggest_flow
 from .learning import ZoneLearning, estimate
 from .model import Config, Decision, Inputs, Mode, Notification, Override, Reading, State
 from .store import config_to_dict, state_to_dict
@@ -53,11 +53,32 @@ def _slug(text: str) -> str:
     return "".join(c if c.isalnum() else "_" for c in text.lower()).strip("_")
 
 
+def _local_date(now: float, days: int = 0) -> str:
+    """Home Assistant's local date (its time zone, not the machine's), as YYYY-MM-DD."""
+    return (dt_util.as_local(dt_util.utc_from_timestamp(now)) + timedelta(days=days)).strftime("%Y-%m-%d")
+
+
 def _duration(seconds: float) -> str:
     minutes = int(round(seconds / 60))
     if minutes < 60:
         return f"{minutes} min"
     return f"{minutes // 60} h {minutes % 60:02d} min"
+
+
+@dataclass
+class GasSources:
+    """Where gas use and the tariff come from (set in the integration's options)."""
+
+    meter: str = ""  # cumulative kWh sensor (total_increasing): the primary source
+    today: str = ""  # optional: kWh so far today, used when the meter's midnight reading is unknown
+    unit_rate: str = ""  # £/kWh
+    standing: str = ""  # £/day
+    power: str = ""  # optional: gas kW now (shown only)
+    fallback_statistic: str = ""  # optional: e.g. bright_meter:gas_consumption, for days the meter lacks
+
+
+BACKFILL_DAYS = 14
+GAS_REFRESH_DELAY_S = 300  # the recorder writes each hour's statistic just after the hour
 
 
 @dataclass
@@ -81,7 +102,8 @@ class SmartHeatingCoordinator:
     def __init__(self, hass: HomeAssistant, store: Store, config: Config, runtime: Runtime,
                  boiler: str, flow_source: str, notify: str,
                  learning: dict[str, ZoneLearning] | None = None,
-                 energy: EnergyLedger | None = None) -> None:
+                 energy: EnergyLedger | None = None,
+                 gas: GasSources | None = None) -> None:
         self.hass = hass
         self.store = store
         self.config = config
@@ -111,6 +133,10 @@ class SmartHeatingCoordinator:
 
         self.learning: dict[str, ZoneLearning] = learning or {}
         self.energy: EnergyLedger = energy or EnergyLedger()
+        self.gas = gas or GasSources()
+        self._gas_hour: int | None = None  # hour whose statistics were last read
+        self._meter_midnight: dict[str, float] = {}  # local date -> meter reading at its start
+        self._tariff: dict[str, float] = {}  # last good unit rate / standing charge
         self._energy_t: float | None = None
         self._forecast_temps: list[tuple[str, float]] = []
         self._forecast_fetched = 0.0
@@ -347,7 +373,7 @@ class SmartHeatingCoordinator:
 
     async def _track_energy(self, now: float) -> None:
         s = self.config.settings
-        date = time.strftime("%Y-%m-%d", time.localtime(now))
+        date = _local_date(now)
         real_on = (self.hass.states.get(self.boiler) or None)
         boiler_on = real_on is not None and real_on.state == STATE_ON
         if self._energy_t is not None:
@@ -355,6 +381,7 @@ class SmartHeatingCoordinator:
             self.energy.add_tracked(date, step)
             if boiler_on:
                 self.energy.add_runtime(date, step)
+            self.energy.track_hour(now, step, boiler_on)
         if boiler_on and self._energy_boiler is False:
             self.energy.add_run(date)
         self._energy_boiler = boiler_on
@@ -362,21 +389,89 @@ class SmartHeatingCoordinator:
         outdoor = self._reading(s.outdoor_sensor).temp
         if outdoor is not None:
             self.energy.add_outdoor(date, outdoor)
-        # Smart meter: file the last full day against its date (data runs a day or so behind)
-        until = self.hass.states.get(s.gas_until_sensor)
-        kwh = self._float_state(s.gas_day_sensor)
-        if until is not None and kwh is not None:
-            try:
-                when = dt_util.parse_datetime(until.state)
-            except (TypeError, ValueError):
-                when = None
-            if when is not None:
-                full_day = (dt_util.as_local(when) - timedelta(days=1)).strftime("%Y-%m-%d")
-                self.energy.set_gas(full_day, kwh, self._float_state(s.gas_cost_day_sensor))
+        hour = int(now // 3600)
+        if self._gas_hour is None or (self._gas_hour != hour and now - hour * 3600 >= GAS_REFRESH_DELAY_S):
+            self._gas_hour = hour
+            await self._refresh_gas(now)
+        kwh = self._gas_today(now)
+        rec = self.energy.days.get(date)
+        if kwh is not None and (rec is None or rec.gas_source not in ("glow", "dcc")):
+            self.energy.set_gas(date, kwh, "live")
         if now - self._forecast_fetched > 3600:
             self._forecast_fetched = now
             await self._fetch_forecast()
         self.energy_cache = self.energy_summary()
+
+    # ------------------------------------------------------------ gas meter
+
+    async def _hourly_statistics(self, statistic_id: str, start: float, end: float) -> dict[float, tuple]:
+        """Hourly (change, state) of a sum statistic, by hour start. Hours without a row are absent."""
+        if not statistic_id or "recorder" not in self.hass.config.components:
+            return {}
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.statistics import statistics_during_period
+
+        try:
+            result = await get_instance(self.hass).async_add_executor_job(
+                statistics_during_period, self.hass, dt_util.utc_from_timestamp(start),
+                dt_util.utc_from_timestamp(end), {statistic_id}, "hour", None, {"change", "state"})
+        except Exception as err:  # noqa: BLE001 - gas figures are optional; heating must go on
+            _LOGGER.warning("Could not read statistics for %s: %s", statistic_id, err)
+            return {}
+        out: dict[float, tuple] = {}
+        for row in result.get(statistic_id, []):
+            begin = row["start"]
+            begin = begin.timestamp() if hasattr(begin, "timestamp") else float(begin)
+            change = row.get("change")
+            if change is None or change < 0:
+                continue  # unknown, or a meter reset: leave the hour as a gap
+            out[begin] = (float(change), row.get("state"))
+        return out
+
+    async def _refresh_gas(self, now: float) -> None:
+        """Re-read the last two weeks of meter statistics: hourly gas, whole days, today's start."""
+        tz = dt_util.DEFAULT_TIME_ZONE
+        start = dt_util.start_of_local_day(dt_util.utc_from_timestamp(now) - timedelta(days=BACKFILL_DAYS))
+        start_ts = start.timestamp()
+        meter = await self._hourly_statistics(self.gas.meter, start_ts, now)
+        for begin, (change, state) in meter.items():
+            self.energy.set_hour_gas(int(begin), change)
+            if state is not None:
+                # The reading at the end of the hour before a local midnight starts the next day
+                end = datetime.fromtimestamp(begin + 3600, tz)
+                if end.hour == 0 and end.minute == 0:
+                    self._meter_midnight[end.date().isoformat()] = float(state)
+        today = _local_date(now)
+        glow_days = {d: v for d, v in complete_days({b: c for b, (c, _) in meter.items()}, tz).items() if d != today}
+        for day, kwh in glow_days.items():
+            self.energy.set_gas(day, kwh, "glow")
+        if self.gas.fallback_statistic:
+            other = await self._hourly_statistics(self.gas.fallback_statistic, start_ts, now)
+            for day, kwh in complete_days({b: c for b, (c, _) in other.items()}, tz).items():
+                if day != today and day not in glow_days:
+                    self.energy.set_gas(day, kwh, "dcc")
+
+    def _gas_today(self, now: float) -> float | None:
+        """Gas used so far today from the meter, or None if the meter can't say."""
+        today = _local_date(now)
+        reading = self._float_state(self.gas.meter)
+        start = self._meter_midnight.get(today)
+        if reading is not None and start is not None and reading >= start:
+            return reading - start
+        # Fallback: the display's own "today" figure, once it has reset for today
+        st = self.hass.states.get(self.gas.today) if self.gas.today else None
+        value = self._float_state(self.gas.today)
+        midnight = dt_util.start_of_local_day(dt_util.utc_from_timestamp(now))
+        if st is not None and value is not None and st.last_changed >= midnight:
+            return value
+        return None
+
+    def _tariff_value(self, key: str, entity_id: str) -> float | None:
+        """Unit rate or standing charge; the last good value while the meter is unavailable."""
+        value = self._float_state(entity_id)
+        if value is not None:
+            self._tariff[key] = value
+        return self._tariff.get(key)
 
     async def _fetch_forecast(self) -> None:
         entity = self.config.settings.weather_entity
@@ -401,23 +496,38 @@ class SmartHeatingCoordinator:
 
     def energy_summary(self) -> dict:
         s = self.config.settings
-        rate = self._float_state(s.gas_rate_sensor)
-        standing = self._float_state(s.gas_standing_sensor)
-        date = time.strftime("%Y-%m-%d")
+        rate = self._tariff_value("rate", self.gas.unit_rate)
+        standing = self._tariff_value("standing", self.gas.standing)
+        date = _local_date(time.time())
         today = self.energy.days.get(date)
-        base, burn, gas_days, learned = self.energy.gas_model()
+        base, burn, gas_days, learned, method = self.energy.gas_model_detail()
         temps = self._forecast_temps or []
         if not temps:
             outdoor = self._reading(s.outdoor_sensor).temp
             if outdoor is not None:
                 temps = [(f"day {i + 1}", outdoor) for i in range(7)]
         recent = [{"date": d, "hours": round(r.hours, 2), "outdoor": round(r.out_mean, 1) if r.out_mean is not None else None,
-                   "gas_kwh": r.gas_kwh, "cost": r.cost}
+                   "gas_kwh": round(r.gas_kwh, 2) if r.gas_kwh is not None else None,
+                   "cost": round(r.gas_kwh * rate, 2) if r.gas_kwh is not None and rate is not None else None,
+                   "gas_source": r.gas_source if r.gas_kwh is not None else None}
                   for d, r in sorted(self.energy.days.items())[-14:]]
+        hours = today.hours if today else 0.0
+        if today is not None and today.gas_kwh is not None and today.gas_source == "live":
+            # Measured: the meter's gas so far today, priced like the estimate (standing charge included)
+            kwh = today.gas_kwh
+            cost = kwh * rate + (standing or 0) if rate is not None else None
+            today_info = {"hours": round(hours, 2), "gas_kwh": round(kwh, 2),
+                          "cost": round(cost, 2) if cost is not None else None, "source": "meter"}
+        else:
+            today_info = {**self.energy.estimate_day(hours, rate, standing), "source": "estimate"}
+        bm = self.energy.burn_model()
         return {
-            "today": {"date": date, **self.energy.estimate_day(today.hours if today else 0.0, rate, standing)},
+            "today": {"date": date, **today_info},
             "forecast": self.energy.forecast(temps, rate, standing),
-            "gas_model": {"base_kwh": round(base, 1), "burn_kw": round(burn, 2), "days": gas_days, "learned": learned},
+            "gas_model": {"base_kwh": round(base, 1), "burn_kw": round(burn, 2), "days": gas_days, "learned": learned,
+                          "method": method, "runs": bm["runs"] if bm else 0,
+                          "run_hours": round(bm["run_hours"], 1) if bm else 0.0},
+            "gas_kw_now": self._float_state(self.gas.power),
             "unit_rate": rate, "standing": standing,
             "recent": recent,
             "flow": self.flow_advice(),
@@ -610,7 +720,7 @@ class SmartHeatingCoordinator:
             self._boiler_on_since = None
         if not self.config.settings.notify_boiler:
             return
-        today = self.energy.days.get(time.strftime("%Y-%m-%d", time.localtime(now)))
+        today = self.energy.days.get(_local_date(now))
         total = _duration(today.hours * 3600 if today else 0.0)
         if decision.boiler_on:
             msg = f"Boiler on: {decision.reason}. {total} so far today."
@@ -626,9 +736,9 @@ class SmartHeatingCoordinator:
             hh, mm = (int(x) for x in s.daily_summary_time.split(":"))
         except (AttributeError, ValueError):
             return
-        lt = time.localtime(now)
-        date = time.strftime("%Y-%m-%d", lt)
-        due = (lt.tm_hour, lt.tm_min) >= (hh, mm)
+        lt = dt_util.as_local(dt_util.utc_from_timestamp(now))
+        date = _local_date(now)
+        due = (lt.hour, lt.minute) >= (hh, mm)
         if self._summary_date is None:
             # Just started: a summary already due today was sent before the restart
             self._summary_date = date if due else ""
@@ -639,8 +749,8 @@ class SmartHeatingCoordinator:
         await self._notify(Notification("summary", self.summary_message(now)))
 
     def summary_message(self, now: float) -> str:
-        date = time.strftime("%Y-%m-%d", time.localtime(now))
-        tomorrow = time.strftime("%Y-%m-%d", time.localtime(now + 86400))
+        date = _local_date(now)
+        tomorrow = _local_date(now, days=1)
         rec = self.energy.days.get(date)
         summary = self.energy_cache or self.energy_summary()
         today = summary["today"]

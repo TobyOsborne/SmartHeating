@@ -7,7 +7,13 @@
         "data": {
           "boiler_switch": "Boiler switch",
           "flow_temperature_entity": "Flow temperature (helper or sensor)",
-          "notify_service": "Notify action (e.g. notify.mobile_app_honor_600)"
+          "notify_service": "Notify action (e.g. notify.mobile_app_honor_600)",
+          "gas_meter_entity": "Gas meter reading (cumulative kWh)",
+          "gas_today_entity": "Gas used today (kWh, optional)",
+          "gas_unit_rate_entity": "Gas unit rate (£/kWh)",
+          "gas_standing_charge_entity": "Gas standing charge (£/day)",
+          "gas_power_entity": "Gas power now (kW, optional)",
+          "gas_fallback_statistic": "Fallback gas statistic for days the meter lacks (optional)"
         }
       }
     },
@@ -20,7 +26,17 @@
         "data": {
           "boiler_switch": "Boiler switch",
           "flow_temperature_entity": "Flow temperature (helper or sensor)",
-          "notify_service": "Notify action"
+          "notify_service": "Notify action",
+          "gas_meter_entity": "Gas meter reading (cumulative kWh)",
+          "gas_today_entity": "Gas used today (kWh, optional)",
+          "gas_unit_rate_entity": "Gas unit rate (£/kWh)",
+          "gas_standing_charge_entity": "Gas standing charge (£/day)",
+          "gas_power_entity": "Gas power now (kW, optional)",
+          "gas_fallback_statistic": "Fallback gas statistic for days the meter lacks (optional)"
+        },
+        "data_description": {
+          "gas_meter_entity": "Daily and hourly gas are read from this sensor's recorder statistics.",
+          "gas_fallback_statistic": "A statistic id such as bright_meter:gas_consumption. Used for days the meter has no complete record of."
         }
       }
     }

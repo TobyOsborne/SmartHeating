@@ -2,15 +2,22 @@
 
 Costs
 -----
-Every day the ledger records how long the boiler ran and the mean outdoor temperature. When
-the smart meter's "last full day" gas figure arrives (a day or so late), it is filed against
-that day. From those days two simple fits are learned:
+Every day the ledger records how long the boiler ran and the mean outdoor temperature, and
+every clock hour how long it ran in that hour. Gas comes from the meter's recorder statistics
+(the local Glow display, with the DCC statistics as a fallback for days the Glow doesn't
+cover): a day's gas is filed only when every hour of that local day has a statistic, so late
+or missing meter data leaves a gap rather than a wrong figure.
 
-* gas used per day = base (hot water, cooking) + burn rate × boiler hours
-* boiler hours per day = hours per degree-day × heating degree-days (base 15.5°)
+Burn rate (gas kW while the boiler fires) is learned from hours:
 
-Today's cost is estimated from the boiler hours so far. The 7-day forecast runs the weather
-forecast's daily temperatures through both fits.
+* base load (hot water, cooking) per hour = mean gas in hours when the boiler was off in that
+  hour and the hour before (meter readings come every 30 minutes, so gas can land an hour late)
+* each boiler run = its hours plus the hour after; its gas, less the base load, over its
+  firing time. Burn rate = total over runs.
+
+Until enough hours are in, it falls back to fitting whole days (gas = base + burn × hours),
+then to typical figures. Boiler hours per day = hours per degree-day × heating degree-days
+(base 15.5°). The 7-day forecast runs the weather forecast's daily temperatures through both.
 
 Flow temperature
 ----------------
@@ -25,6 +32,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, time, timedelta, tzinfo
 
 from .controller import radiator_output_w
 
@@ -34,6 +42,14 @@ DEFAULT_BASE_KWH = 3.0  # hot water etc. per day, until learned
 MIN_DAYS = 4
 FULL_DAY_S = 20 * 3600  # a day only teaches the models if it was recorded for at least this long
 KEEP_DAYS = 60
+KEEP_HOURS = 14 * 24
+HOUR_FULL_S = 3300  # an hour only teaches the burn rate if it was recorded for at least this long
+ON_HOUR_S = 30  # boiler on less than this in an hour counts as off
+MIN_QUIET_HOURS = 24
+MIN_RUNS = 3
+MIN_RUN_HOURS = 1.5
+BURN_RANGE = (2.0, 30.0)
+TRUSTED_GAS = (None, "glow", "dcc")  # sources whole-day models learn from (None = before 0.7)
 FLOW_MARGIN = 1.3  # radiators must give 30 % more than the loss, so the room can warm up
 FLOW_MIN, FLOW_MAX = 40, 75
 
@@ -44,9 +60,10 @@ class DayRecord:
     out_sum: float = 0.0
     out_n: int = 0
     gas_kwh: float | None = None  # from the smart meter, when it arrives
-    cost: float | None = None
+    cost: float | None = None  # no longer used: cost is worked out from gas_kwh and the tariff
     tracked_s: float = 0.0  # how much of the day was actually recorded
     runs: int = 0  # times the boiler came on
+    gas_source: str | None = None  # "glow" / "dcc" (complete statistics) or "live" (today, so far)
 
     @property
     def full(self) -> bool:
@@ -63,8 +80,16 @@ class DayRecord:
 
 
 @dataclass
+class HourRecord:
+    on_s: float = 0.0  # boiler on-time in this hour
+    tracked_s: float = 0.0  # how much of the hour was recorded
+    gas_kwh: float | None = None  # from the meter's hourly statistic; None = unknown, never 0
+
+
+@dataclass
 class EnergyLedger:
     days: dict[str, DayRecord] = field(default_factory=dict)  # "YYYY-MM-DD" -> record
+    hours: dict[int, HourRecord] = field(default_factory=dict)  # hour start (epoch s) -> record
 
     # ---------------------------------------------------------------- recording
 
@@ -90,18 +115,92 @@ class EnergyLedger:
         rec.out_sum += temp
         rec.out_n += 1
 
-    def set_gas(self, date: str, kwh: float, cost: float | None) -> None:
+    def set_gas(self, date: str, kwh: float, source: str) -> None:
         rec = self.day(date)
-        rec.gas_kwh, rec.cost = kwh, cost
+        rec.gas_kwh, rec.gas_source, rec.cost = kwh, source, None
+
+    def hour(self, start: int) -> HourRecord:
+        rec = self.hours.get(start)
+        if rec is None:
+            rec = self.hours[start] = HourRecord()
+            for old in sorted(self.hours)[:-KEEP_HOURS]:
+                del self.hours[old]
+        return rec
+
+    def track_hour(self, now: float, seconds: float, boiler_on: bool) -> None:
+        rec = self.hour(int(now // 3600) * 3600)
+        rec.tracked_s += seconds
+        if boiler_on:
+            rec.on_s += seconds
+
+    def set_hour_gas(self, start: int, kwh: float) -> None:
+        """File an hour's gas; only hours whose boiler time was recorded can teach anything."""
+        rec = self.hours.get(start)
+        if rec is not None:
+            rec.gas_kwh = kwh
 
     # ---------------------------------------------------------------- models
 
+    def burn_model(self) -> dict | None:
+        """Burn kW and base kWh per hour from hourly gas and boiler time, or None until known."""
+        usable = {h for h, r in self.hours.items() if r.gas_kwh is not None and r.tracked_s >= HOUR_FULL_S}
+
+        def on(h: int) -> bool:
+            return self.hours[h].on_s >= ON_HOUR_S
+
+        quiet = [self.hours[h].gas_kwh for h in usable
+                 if not on(h) and h - 3600 in usable and not on(h - 3600)]
+        if len(quiet) < MIN_QUIET_HOURS:
+            return None
+        base_h = sum(quiet) / len(quiet)
+        runs = gas = on_s = 0.0
+        hours = sorted(usable)
+        i = 0
+        while i < len(hours):
+            h = hours[i]
+            if not on(h) or (h - 3600 in self.hours and self.hours[h - 3600].on_s >= ON_HOUR_S):
+                i += 1
+                continue
+            # A run: consecutive hours with the boiler on, then the hour after (gas lands late)
+            chain = [h]
+            while chain[-1] + 3600 in self.hours and on(chain[-1] + 3600):
+                chain.append(chain[-1] + 3600)
+            chain.append(chain[-1] + 3600)
+            i += 1
+            if not all(c in usable for c in chain):
+                continue  # a gap in the meter data or the recording: skip this run
+            runs += 1
+            gas += sum(self.hours[c].gas_kwh for c in chain) - base_h * len(chain)
+            on_s += sum(self.hours[c].on_s for c in chain)
+        if runs < MIN_RUNS or on_s / 3600 < MIN_RUN_HOURS:
+            return None
+        burn = gas / (on_s / 3600)
+        if not BURN_RANGE[0] <= burn <= BURN_RANGE[1]:
+            return None
+        return {"burn_kw": burn, "base_kwh_h": base_h, "runs": int(runs), "run_hours": on_s / 3600,
+                "quiet_hours": len(quiet)}
+
     def gas_model(self) -> tuple[float, float, int, bool]:
-        """(base kWh/day, burn kW, days used, learned?) from days with both meter and runtime."""
+        """(base kWh/day, burn kW, days used, learned?) from hourly gas, else whole days."""
+        base, burn, n, learned, _ = self.gas_model_detail()
+        return base, burn, n, learned
+
+    def gas_model_detail(self) -> tuple[float, float, int, bool, str]:
+        """As gas_model, plus how it was learned: "hourly", "daily" or "default"."""
         # Only days recorded from start to finish: a part-recorded day under-counts boiler
-        # hours, which would push its gas into the hot-water base.
-        pts = [(r.hours, r.gas_kwh) for r in self.days.values() if r.gas_kwh is not None and r.full]
+        # hours, which would push its gas into the hot-water base. Today's running total
+        # ("live") isn't a whole day either.
+        pts = [(r.hours, r.gas_kwh) for r in self.days.values()
+               if r.gas_kwh is not None and r.full and r.gas_source in TRUSTED_GAS]
         n = len(pts)
+        bm = self.burn_model()
+        if bm is not None:
+            burn = bm["burn_kw"]
+            if pts:
+                base = max(0.0, sum(g - burn * h for h, g in pts) / n)
+            else:
+                base = bm["base_kwh_h"] * 24
+            return base, burn, n, True, "hourly"
         if n >= MIN_DAYS:
             mx = sum(p[0] for p in pts) / n
             my = sum(p[1] for p in pts) / n
@@ -109,13 +208,13 @@ class EnergyLedger:
             if sxx > 1.0:  # needs days with different amounts of heating
                 rate = sum((p[0] - mx) * (p[1] - my) for p in pts) / sxx
                 base = my - rate * mx
-                if 2.0 <= rate <= 30.0 and base >= 0:
-                    return base, rate, n, True
+                if BURN_RANGE[0] <= rate <= BURN_RANGE[1] and base >= 0:
+                    return base, rate, n, True, "daily"
         base = DEFAULT_BASE_KWH
         quiet = [p[1] for p in pts if p[0] < 0.2]
         if quiet:
             base = sum(quiet) / len(quiet)
-        return base, DEFAULT_BURN_KW, n, False
+        return base, DEFAULT_BURN_KW, n, False, "default"
 
     def hours_model(self) -> tuple[float | None, int]:
         """Boiler hours per heating degree-day, from complete days that needed heat."""
@@ -151,12 +250,32 @@ class EnergyLedger:
     # ---------------------------------------------------------------- storage
 
     def to_dict(self) -> dict:
-        return {d: asdict(r) for d, r in self.days.items()}
+        return {"days": {d: asdict(r) for d, r in self.days.items()},
+                "hours": {str(h): asdict(r) for h, r in self.hours.items()}}
 
     @classmethod
     def from_dict(cls, data: dict) -> "EnergyLedger":
-        names = set(DayRecord.__dataclass_fields__)
-        return cls({d: DayRecord(**{k: v for k, v in r.items() if k in names}) for d, r in data.items()})
+        if "days" not in data:
+            data = {"days": data, "hours": {}}  # stored before 0.7: just the days
+        dn, hn = set(DayRecord.__dataclass_fields__), set(HourRecord.__dataclass_fields__)
+        return cls({d: DayRecord(**{k: v for k, v in r.items() if k in dn}) for d, r in data["days"].items()},
+                   {int(h): HourRecord(**{k: v for k, v in r.items() if k in hn})
+                    for h, r in data.get("hours", {}).items()})
+
+
+def complete_days(hourly: dict[float, float], tz: tzinfo) -> dict[str, float]:
+    """Total gas for each local day that has a statistic for every one of its hours."""
+    by_day: dict = {}
+    for start, kwh in hourly.items():
+        by_day.setdefault(datetime.fromtimestamp(start, tz).date(), {})[start] = kwh
+    out = {}
+    for day, rows in by_day.items():
+        first = datetime.combine(day, time(0), tz).timestamp()
+        last = datetime.combine(day + timedelta(days=1), time(0), tz).timestamp()
+        needed = {first + i * 3600 for i in range(round((last - first) / 3600))}
+        if needed <= set(rows):
+            out[day.isoformat()] = sum(rows[h] for h in needed)
+    return out
 
 
 def suggest_flow(*, half_life_h: float, free_heat: float, warmup_per_kw: float | None,

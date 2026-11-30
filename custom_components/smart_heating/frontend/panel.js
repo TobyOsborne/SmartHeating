@@ -465,8 +465,8 @@ class SmartHeatingPanel extends HTMLElement {
       <div class="cards">
         <section class="card"><h2>Today so far</h2>
           <div class="big-num">${money(t.cost)}</div>
-          <div class="sub">${num(t.hours)} h of boiler · about ${num(t.gas_kwh)} kWh of gas</div>
-          <p class="hint">Estimated: ${num(g.base_kwh)} kWh a day for hot water and cooking, plus ${num(g.burn_kw)} kW while the boiler fires${g.learned ? `, learned from ${g.days} days of smart-meter readings` : " (typical figures until a few days of smart-meter readings are in)"}. Gas at ${E.unit_rate != null ? (E.unit_rate * 100).toFixed(1) + "p/kWh" : "–"} plus ${E.standing != null ? (E.standing * 100).toFixed(1) + "p" : "–"} a day standing charge.</p>
+          <div class="sub">${num(t.hours)} h of boiler · ${t.source === "meter" ? `${num(t.gas_kwh)} kWh of gas (meter)` : `about ${num(t.gas_kwh)} kWh of gas (estimated: meter unavailable)`}${E.gas_kw_now != null ? ` · burning ${num(E.gas_kw_now, 1)} kW now` : ""}</div>
+          <p class="hint">Model: ${num(g.base_kwh)} kWh a day for hot water and cooking, plus ${num(g.burn_kw)} kW while the boiler fires${g.method === "hourly" ? `, learned hour by hour from ${g.runs} boiler runs (${num(g.run_hours)} h of firing)` : g.method === "daily" ? `, learned from ${g.days} days of smart-meter readings` : " (typical figures until enough meter readings are in)"}. Gas at ${E.unit_rate != null ? (E.unit_rate * 100).toFixed(1) + "p/kWh" : "–"} plus ${E.standing != null ? (E.standing * 100).toFixed(1) + "p" : "–"} a day standing charge.</p>
         </section>
         <section class="card"><h2>Next 7 days</h2>
           ${f.status === "learning" ? `<div class="big-num">–</div><p class="hint">Learning how the boiler's hours follow the weather: ${f.days_recorded || 0} of ${f.needed} full days recorded.</p>` : `
@@ -482,7 +482,7 @@ class SmartHeatingPanel extends HTMLElement {
       </div>
       ${(E.recent || []).length ? `<section class="card"><h2>Recent days</h2>
         <div class="row sub"><span class="grow">Date</span><span class="num">Boiler</span><span class="num">Outside</span><span class="num">Gas (meter)</span><span class="num">Cost</span></div>
-        ${E.recent.slice().reverse().map((d) => `<div class="row"><span class="grow">${esc(d.date)}</span><span class="num">${num(d.hours)} h</span><span class="num">${d.outdoor != null ? num(d.outdoor) + "°" : "–"}</span><span class="num">${d.gas_kwh != null ? num(d.gas_kwh) + " kWh" : "–"}</span><span class="num">${money(d.cost)}</span></div>`).join("")}
+        ${E.recent.slice().reverse().map((d) => `<div class="row"><span class="grow">${esc(d.date)}</span><span class="num">${num(d.hours)} h</span><span class="num">${d.outdoor != null ? num(d.outdoor) + "°" : "–"}</span><span class="num" title="${d.gas_source === "live" ? "so far (day not complete in the meter's statistics yet)" : d.gas_source ? "from " + (d.gas_source === "glow" ? "the Glow display" : "DCC data") : ""}">${d.gas_kwh != null ? num(d.gas_kwh) + " kWh" + (d.gas_source === "live" ? "*" : "") : "–"}</span><span class="num">${money(d.cost)}</span></div>`).join("")}
       </section>` : ""}`;
   }
 
@@ -503,13 +503,8 @@ class SmartHeatingPanel extends HTMLElement {
       <section class="card"><h2>Sensors</h2><div class="grid">
         <label>Outdoor temperature <input id="s-out" list="temps" data-f="settings.outdoor_sensor" value="${esc(s.outdoor_sensor)}"></label>
         <label>Weather (for the cost forecast) <input id="s-wx" data-f="settings.weather_entity" value="${esc(s.weather_entity)}"></label>
-        <label>Gas used, last full day <input id="s-g1" data-f="settings.gas_day_sensor" value="${esc(s.gas_day_sensor)}"></label>
-        <label>Gas cost, last full day <input id="s-g2" data-f="settings.gas_cost_day_sensor" value="${esc(s.gas_cost_day_sensor)}"></label>
-        <label>Gas data until <input id="s-g3" data-f="settings.gas_until_sensor" value="${esc(s.gas_until_sensor)}"></label>
-        <label>Gas unit rate (£/kWh) <input id="s-g4" data-f="settings.gas_rate_sensor" value="${esc(s.gas_rate_sensor)}"></label>
-        <label>Gas standing charge (£/day) <input id="s-g5" data-f="settings.gas_standing_sensor" value="${esc(s.gas_standing_sensor)}"></label>
       </div><datalist id="temps">${this._data.entities.temperature.map((e) => `<option value="${esc(e)}">`).join("")}</datalist>
-      <p class="hint">Boiler relay, flow temperature and notifications are set in Settings → Devices & services → Smart Heating → Configure.</p></section>`;
+      <p class="hint">Boiler relay, flow temperature, notifications and the gas meter are set in Settings → Devices & services → Smart Heating → Configure.</p></section>`;
   }
 }
 

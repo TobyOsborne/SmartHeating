@@ -166,16 +166,21 @@ async def test_zero_glitch_does_not_trigger_frost_or_window(hass: HomeAssistant)
     assert zone.attributes["ignored_readings"] == 1
 
 
-async def test_energy_sensors_track_boiler_time_and_meter(hass: HomeAssistant, freezer) -> None:
+GLOW = "sensor.glow_smart_meter_84cca847cc94"
+
+
+def _tariff(hass: HomeAssistant) -> None:
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import_unit_rate", "0.077")
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import_standing_charge", "0.1683")
+
+
+async def test_energy_sensors_estimate_while_the_meter_is_unavailable(hass: HomeAssistant, freezer) -> None:
     _world(hass)
+    _tariff(hass)
     hass.states.async_set("sensor.outdoor_temperature", "7")
-    hass.states.async_set("sensor.house_dcc_sourced_gas_last_full_day", "21.8")
-    hass.states.async_set("sensor.house_dcc_sourced_gas_cost_last_full_day", "1.68")
-    hass.states.async_set("sensor.house_dcc_sourced_gas_data_until", "2026-11-22T17:00:00+00:00")
-    hass.states.async_set("sensor.house_dcc_sourced_gas_unit_rate", "0.077")
-    hass.states.async_set("sensor.house_dcc_sourced_gas_standing_charge", "0.1683")
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import", "unavailable")
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import_today", "unknown")
     entry = await _setup(hass)
-    coord = entry.runtime_data
     hass.states.async_set("switch.boiler", "on")
     for _ in range(30):
         freezer.tick(timedelta(minutes=1))
@@ -183,11 +188,60 @@ async def test_energy_sensors_track_boiler_time_and_meter(hass: HomeAssistant, f
         await hass.async_block_till_done()
     hours = float(hass.states.get("sensor.smart_heating_boiler_hours_today").state)
     assert 0.45 < hours < 0.55
-    cost = float(hass.states.get("sensor.smart_heating_heating_cost_today").state)
-    assert cost == round((3.0 + 7.0 * hours) * 0.077 + 0.1683, 2) or abs(cost - ((3 + 7 * hours) * 0.077 + 0.1683)) < 0.02
-    assert coord.energy.days["2026-11-21"].gas_kwh == 21.8
+    cost_state = hass.states.get("sensor.smart_heating_heating_cost_today")
+    assert cost_state.attributes["source"] == "estimate"  # unavailable is never read as 0 kWh
+    assert abs(float(cost_state.state) - ((3 + 7 * hours) * 0.077 + 0.1683)) < 0.02
     assert hass.states.get("sensor.smart_heating_heating_cost_next_7_days").attributes["status"] == "learning"
     assert hass.states.get("sensor.smart_heating_suggested_flow_temperature").attributes["status"] == "learning"
+    assert entry.runtime_data.energy.days[next(iter(entry.runtime_data.energy.days))].gas_kwh is None
+
+
+async def test_gas_comes_from_meter_statistics_with_dcc_fallback(hass: HomeAssistant, freezer, monkeypatch) -> None:
+    from homeassistant.util import dt as dt_util
+    from custom_components.smart_heating.coordinator import SmartHeatingCoordinator
+
+    await hass.config.async_set_time_zone("Europe/London")
+    freezer.move_to("2026-11-30 12:10:00+00:00")
+
+    def hours_of(day: str, n: int | None = None) -> list[float]:
+        start = dt_util.start_of_local_day(dt_util.parse_datetime(f"{day}T12:00:00+00:00")).timestamp()
+        return [start + i * 3600 for i in range(24 if n is None else n)]
+
+    glow, reading = {}, 1000.0
+    for h in hours_of("2026-11-28") + hours_of("2026-11-29") + hours_of("2026-11-30", 12):
+        reading += 1.0
+        glow[h] = (1.0, reading)
+    midnight = reading - 12  # cumulative at the start of 30 Nov
+    dcc = {h: (0.9, None) for h in hours_of("2026-11-27") + hours_of("2026-11-28")}
+    dcc.update({h: (0.5, None) for h in hours_of("2026-11-29", 3)})  # DCC late: 29th incomplete
+
+    async def fake(self, statistic_id, start, end):
+        return {f"{GLOW}_smart_meter_gas_import": glow, "bright_meter:gas_consumption": dcc}.get(statistic_id, {})
+
+    monkeypatch.setattr(SmartHeatingCoordinator, "_hourly_statistics", fake)
+    _world(hass)
+    _tariff(hass)
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import", str(midnight + 5.5))
+    entry = await _setup(hass)
+    coord = entry.runtime_data
+    days = coord.energy.days
+    assert (days["2026-11-28"].gas_kwh, days["2026-11-28"].gas_source) == (24.0, "glow")  # Glow wins over DCC
+    assert (days["2026-11-29"].gas_kwh, days["2026-11-29"].gas_source) == (24.0, "glow")
+    assert days["2026-11-27"].gas_source == "dcc" and abs(days["2026-11-27"].gas_kwh - 21.6) < 1e-6
+    assert (days["2026-11-30"].gas_kwh, days["2026-11-30"].gas_source) == (5.5, "live")
+
+    cost = hass.states.get("sensor.smart_heating_heating_cost_today")
+    assert cost.attributes["source"] == "meter" and cost.attributes["gas_kwh"] == 5.5
+    assert float(cost.state) == round(5.5 * 0.077 + 0.1683, 2)
+    recent = {d["date"]: d for d in cost.attributes["recent_days"]}
+    assert recent["2026-11-28"]["cost"] == round(24 * 0.077, 2)
+
+    # Meter drops out: today's figure stays at its last reading rather than falling to 0
+    hass.states.async_set(f"{GLOW}_smart_meter_gas_import", "unavailable")
+    freezer.tick(timedelta(minutes=1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.smart_heating_heating_cost_today").attributes["gas_kwh"] == 5.5
 
 
 async def test_trv_changed_by_hand_is_put_back(hass: HomeAssistant, freezer) -> None:
@@ -310,7 +364,8 @@ async def test_cooling_is_learned_with_primary_valves_open_once_boiler_has_reste
 
 
 async def test_daily_summary(hass: HomeAssistant, freezer) -> None:
-    freezer.move_to("2026-11-28 20:58:00")
+    await hass.config.async_set_time_zone("Europe/London")
+    freezer.move_to("2026-11-28 20:58:00+00:00")
     _world(hass, office=17.0)
     await _setup(hass)
     coord = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
@@ -339,3 +394,4 @@ async def test_daily_summary(hass: HomeAssistant, freezer) -> None:
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert len([n for n in notes if n.data["data"]["tag"] == "smart_heating_summary"]) == 1  # once a day
+

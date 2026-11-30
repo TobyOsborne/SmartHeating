@@ -88,9 +88,29 @@ The **Costs & flow** tab and four sensors:
 | `sensor.smart_heating_heating_cost_next_7_days` | Forecast from boiler hours per degree-day and the weather forecast; `days` attribute per day |
 | `sensor.smart_heating_suggested_flow_temperature` | Lowest flow that lets the primary room's radiators hold its goal (from learned cooling and warm-up) |
 
-Each day's boiler hours and mean outdoor temperature are stored; the smart meter's "last full day" gas
-is filed against its day when it arrives. Base and burn rate are learned after 4 days with differing
-heating; the forecast after 4 full days. The meter and weather entities are set in Settings.
+Each day's boiler hours and mean outdoor temperature are stored. The weather entity is set in Settings.
+
+### Gas from the local Glow display (0.7.0)
+
+The gas meter is set in **Settings → Devices & services → Smart Heating → Configure**, defaulting to
+the Hildebrand Glow display's sensors: the cumulative gas reading, gas today, unit rate, standing
+charge and gas power, plus a fallback statistic (`bright_meter:gas_consumption`, the DCC data).
+
+- **Past days** come from the cumulative reading's hourly recorder statistics. A day is filed only
+  when every hour of it has a statistic; otherwise the DCC statistics fill it if they are complete
+  for that day, and if neither is, the day stays blank. The last 14 days are re-read at startup
+  and at five past every hour, so late DCC data fills gaps as it arrives.
+- **Today** is measured: the reading now less the reading at midnight (from statistics), or the
+  Glow's own "today" figure once it has reset for the day. Only if the meter can't say does it fall
+  back to the estimate (`source` attribute: `meter` or `estimate`). Unavailable or unknown readings
+  are never taken as 0; the last good figure stands.
+- **Cost** = gas kWh × unit rate, plus the standing charge for today and the forecast (recent days
+  show gas cost only). The Glow's cost sensor isn't used, as it already includes the standing charge.
+- **Burn rate** is learned hour by hour: base load is the average gas in hours with the boiler off
+  (that hour and the one before, as readings arrive every 30 minutes), and each boiler run's gas,
+  less that base, over its firing time gives kW while firing. It needs 24 quiet hours and 3 runs
+  totalling 1.5 hours of firing; until then whole days are fitted, then typical figures.
+  `model_method` on the cost sensor says which is in use.
 
 ## Boost, frost, learning and notifications (0.6.0)
 

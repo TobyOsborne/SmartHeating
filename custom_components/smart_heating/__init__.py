@@ -15,16 +15,28 @@ from homeassistant.helpers.storage import Store
 from .const import (
     CONF_BOILER,
     CONF_FLOW_SOURCE,
+    CONF_GAS_FALLBACK,
+    CONF_GAS_METER,
+    CONF_GAS_POWER,
+    CONF_GAS_RATE,
+    CONF_GAS_STANDING,
+    CONF_GAS_TODAY,
     CONF_NOTIFY,
     DEFAULT_BOILER,
     DEFAULT_FLOW_SOURCE,
+    DEFAULT_GAS_FALLBACK,
+    DEFAULT_GAS_METER,
+    DEFAULT_GAS_POWER,
+    DEFAULT_GAS_RATE,
+    DEFAULT_GAS_STANDING,
+    DEFAULT_GAS_TODAY,
     DEFAULT_NOTIFY,
     DOMAIN,
     PLATFORMS,
     STORAGE_KEY,
     STORAGE_VERSION,
 )
-from .coordinator import Runtime, SmartHeatingCoordinator
+from .coordinator import GasSources, Runtime, SmartHeatingCoordinator
 from .model import Mode
 from .energy import EnergyLedger
 from .learning import ZoneLearning, seed_from_pi
@@ -32,11 +44,29 @@ from .seed import PI_COOLING, seed_config
 from .store import config_from_dict
 from . import panel, websocket
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 _LOGGER = logging.getLogger(__name__)
 
 type SmartHeatingConfigEntry = ConfigEntry[SmartHeatingCoordinator]
+
+
+def gas_sources(opts: dict) -> GasSources:
+    """Gas entities from the options. Before they were first saved, use the Glow defaults;
+    after that, an optional field left empty means "don't use one"."""
+    saved = CONF_GAS_METER in opts
+
+    def pick(key: str, default: str) -> str:
+        return opts.get(key) or ("" if saved else default)
+
+    return GasSources(
+        meter=pick(CONF_GAS_METER, DEFAULT_GAS_METER),
+        today=pick(CONF_GAS_TODAY, DEFAULT_GAS_TODAY),
+        unit_rate=pick(CONF_GAS_RATE, DEFAULT_GAS_RATE),
+        standing=pick(CONF_GAS_STANDING, DEFAULT_GAS_STANDING),
+        power=pick(CONF_GAS_POWER, DEFAULT_GAS_POWER),
+        fallback_statistic=pick(CONF_GAS_FALLBACK, DEFAULT_GAS_FALLBACK),
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: SmartHeatingConfigEntry) -> bool:
@@ -77,6 +107,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: SmartHeatingConfigEntry)
         notify=opts.get(CONF_NOTIFY, DEFAULT_NOTIFY),
         learning=learning,
         energy=energy,
+        gas=gas_sources(opts),
     )
     entry.runtime_data = coordinator
     if "config" not in data or "learning" not in data:

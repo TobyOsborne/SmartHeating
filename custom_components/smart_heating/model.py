@@ -93,12 +93,7 @@ class Settings:
     notify_boiler: bool = False  # notify each time the boiler turns on or off
     notify_daily_summary: bool = False  # one notification a day: boiler time, runs, cost, tomorrow
     daily_summary_time: str = "21:00"  # local time, HH:MM
-    # Costs: smart meter gas (DCC / Glow) sensors and a weather entity for the forecast
-    gas_day_sensor: str = "sensor.house_dcc_sourced_gas_last_full_day"
-    gas_cost_day_sensor: str = "sensor.house_dcc_sourced_gas_cost_last_full_day"
-    gas_until_sensor: str = "sensor.house_dcc_sourced_gas_data_until"
-    gas_rate_sensor: str = "sensor.house_dcc_sourced_gas_unit_rate"
-    gas_standing_sensor: str = "sensor.house_dcc_sourced_gas_standing_charge"
+    # Weather entity for the cost forecast (the gas meter is set in the integration's options)
     weather_entity: str = "weather.home"
 
 
