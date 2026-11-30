@@ -244,6 +244,70 @@ async def test_gas_comes_from_meter_statistics_with_dcc_fallback(hass: HomeAssis
     assert hass.states.get("sensor.smart_heating_heating_cost_today").attributes["gas_kwh"] == 5.5
 
 
+async def test_days_without_real_gas_data_stay_null_until_it_arrives(hass: HomeAssistant, freezer, monkeypatch) -> None:
+    from homeassistant.util import dt as dt_util
+    from custom_components.smart_heating.coordinator import SmartHeatingCoordinator
+
+    await hass.config.async_set_time_zone("Europe/London")
+    freezer.move_to("2026-11-30 12:10:00+00:00")
+
+    def hours_of(day: str) -> list[float]:
+        start = dt_util.start_of_local_day(dt_util.parse_datetime(f"{day}T12:00:00+00:00")).timestamp()
+        return [start + i * 3600 for i in range(24)]
+
+    # DCC: 28th real; 29th padded with zero rows (not delivered yet); 27th no rows at all
+    dcc = {h: (0.9, 0.9) for h in hours_of("2026-11-28")}
+    dcc.update({h: (0.0, 0.0) for h in hours_of("2026-11-29")})
+    stats = {"bright_meter:gas_consumption": dcc}
+
+    async def fake(self, statistic_id, start, end):
+        return stats.get(statistic_id, {})
+
+    monkeypatch.setattr(SmartHeatingCoordinator, "_hourly_statistics", fake)
+    _world(hass)
+    _tariff(hass)
+    entry = await _setup(hass)
+    coord = entry.runtime_data
+    days = coord.energy.days
+    now = dt_util.utcnow().timestamp()
+    assert abs(days["2026-11-28"].gas_kwh - 21.6) < 1e-6
+    assert days.get("2026-11-29") is None or days["2026-11-29"].gas_kwh is None
+    assert days.get("2026-11-27") is None or days["2026-11-27"].gas_kwh is None
+
+    # A 0.0 stored by the old version, with the boiler known to have run, is cleared on refresh
+    days["2026-11-29"] = type(days["2026-11-28"])(hours=1.5, tracked_s=86400)
+    coord.energy.set_gas("2026-11-29", 0.0, "dcc")
+    await coord._refresh_gas(now)
+    assert days["2026-11-29"].gas_kwh is None and days["2026-11-29"].gas_source is None
+    recent = {d["date"]: d for d in coord.energy_summary()["recent"]}
+    assert recent["2026-11-29"]["gas_kwh"] is None and recent["2026-11-29"]["cost"] is None
+    assert coord.energy_summary()["gas_model"]["days"] == 0  # 28th wasn't recorded by us; 29th is null
+
+    # A recorder hiccup clears nothing
+    stats_saved = dict(stats)
+    stats.clear()
+    monkeypatch.setattr(SmartHeatingCoordinator, "_hourly_statistics",
+                        lambda self, *a: _none())
+    await coord._refresh_gas(now)
+    assert abs(days["2026-11-28"].gas_kwh - 21.6) < 1e-6
+    stats.update(stats_saved)
+    monkeypatch.setattr(SmartHeatingCoordinator, "_hourly_statistics", fake)
+
+    # DCC delivers the 29th a day late: the next refresh fills it in
+    dcc.update({h: (0.85, 0.85) for h in hours_of("2026-11-29")})
+    await coord._refresh_gas(now)
+    assert days["2026-11-29"].gas_source == "dcc" and abs(days["2026-11-29"].gas_kwh - 20.4) < 1e-6
+
+    # Fallback data short of what the meter had already counted that day is rejected
+    days["2026-11-29"].gas_source, days["2026-11-29"].gas_kwh = "live", 23.0
+    await coord._refresh_gas(now)
+    assert (days["2026-11-29"].gas_source, days["2026-11-29"].gas_kwh) == ("live", 23.0)
+
+
+async def _none():
+    return None
+
+
 async def test_trv_changed_by_hand_is_put_back(hass: HomeAssistant, freezer) -> None:
     _world(hass, office=19.0)  # Office warm: boiler off, every valve should be closed (5°)
     climate_calls = async_mock_service(hass, "climate", "set_temperature")

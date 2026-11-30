@@ -50,6 +50,7 @@ MIN_RUNS = 3
 MIN_RUN_HOURS = 1.5
 BURN_RANGE = (2.0, 30.0)
 TRUSTED_GAS = (None, "glow", "dcc")  # sources whole-day models learn from (None = before 0.7)
+MIN_FIRING_KW = 1.0  # any boiler burns far more than this while it fires
 FLOW_MARGIN = 1.3  # radiators must give 30 % more than the loss, so the room can warm up
 FLOW_MIN, FLOW_MAX = 40, 75
 
@@ -77,6 +78,19 @@ class DayRecord:
     def hdd(self) -> float | None:
         m = self.out_mean
         return max(0.0, HDD_BASE - m) if m is not None else None
+
+
+def plausible_gas(rec: DayRecord | None, kwh: float) -> bool:
+    """Whether a whole day's gas total can be real, or is placeholder/missing data.
+
+    Meter statistics can hold rows of 0 for hours the data hasn't arrived for (the DCC
+    integration pads with zeros), so a complete day can sum to 0 without being a real 0.
+    """
+    if rec is None or not rec.full:
+        return kwh > 0  # can't check against the boiler: exactly 0 is far likelier missing
+    if rec.hours >= 0.1:
+        return kwh >= rec.hours * MIN_FIRING_KW  # the boiler ran, so gas was burned
+    return kwh >= 0  # no heating that day: 0 can be real (away, no hot water)
 
 
 @dataclass
@@ -118,6 +132,12 @@ class EnergyLedger:
     def set_gas(self, date: str, kwh: float, source: str) -> None:
         rec = self.day(date)
         rec.gas_kwh, rec.gas_source, rec.cost = kwh, source, None
+
+    def clear_gas(self, date: str) -> None:
+        """Back to unknown (null), e.g. when a day filed earlier turns out to be placeholder data."""
+        rec = self.days.get(date)
+        if rec is not None:
+            rec.gas_kwh, rec.gas_source, rec.cost = None, None, None
 
     def hour(self, start: int) -> HourRecord:
         rec = self.hours.get(start)
@@ -191,7 +211,7 @@ class EnergyLedger:
         # hours, which would push its gas into the hot-water base. Today's running total
         # ("live") isn't a whole day either.
         pts = [(r.hours, r.gas_kwh) for r in self.days.values()
-               if r.gas_kwh is not None and r.full and r.gas_source in TRUSTED_GAS]
+               if r.gas_kwh is not None and r.full and r.gas_source in TRUSTED_GAS and plausible_gas(r, r.gas_kwh)]
         n = len(pts)
         bm = self.burn_model()
         if bm is not None:

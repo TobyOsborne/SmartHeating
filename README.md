@@ -100,6 +100,11 @@ charge and gas power, plus a fallback statistic (`bright_meter:gas_consumption`,
   when every hour of it has a statistic; otherwise the DCC statistics fill it if they are complete
   for that day, and if neither is, the day stays blank. The last 14 days are re-read at startup
   and at five past every hour, so late DCC data fills gaps as it arrives.
+- **Placeholder zeros aren't gas.** The DCC statistics pad hours not yet delivered with rows of 0,
+  so a "complete" day can sum to 0. A day whose total is less than 1 kW for each hour the boiler
+  ran (or exactly 0 on a day this integration didn't record) is treated as not delivered: blank,
+  left out of the models, and re-checked every hour. A fallback total below what the Glow already
+  measured that day is rejected too. A recorded day with no boiler time can still be a real 0.
 - **Today** is measured: the reading now less the reading at midnight (from statistics), or the
   Glow's own "today" figure once it has reset for the day. Only if the meter can't say does it fall
   back to the estimate (`source` attribute: `meter` or `estimate`). Unavailable or unknown readings

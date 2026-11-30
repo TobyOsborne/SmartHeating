@@ -41,7 +41,7 @@ from .const import (
 )
 from .sensors import ReadingFilter
 from .controller import WindowDetector, radiator_output_w, tick
-from .energy import EnergyLedger, complete_days, suggest_flow
+from .energy import EnergyLedger, complete_days, plausible_gas, suggest_flow
 from .learning import ZoneLearning, estimate
 from .model import Config, Decision, Inputs, Mode, Notification, Override, Reading, State
 from .store import config_to_dict, state_to_dict
@@ -404,10 +404,13 @@ class SmartHeatingCoordinator:
 
     # ------------------------------------------------------------ gas meter
 
-    async def _hourly_statistics(self, statistic_id: str, start: float, end: float) -> dict[float, tuple]:
-        """Hourly (change, state) of a sum statistic, by hour start. Hours without a row are absent."""
+    async def _hourly_statistics(self, statistic_id: str, start: float, end: float) -> dict[float, tuple] | None:
+        """Hourly (change, state) of a sum statistic, by hour start. Hours without a row are absent.
+
+        None means the statistics couldn't be read at all (as opposed to {}: read, no rows).
+        """
         if not statistic_id or "recorder" not in self.hass.config.components:
-            return {}
+            return None
         from homeassistant.components.recorder import get_instance
         from homeassistant.components.recorder.statistics import statistics_during_period
 
@@ -417,7 +420,7 @@ class SmartHeatingCoordinator:
                 dt_util.utc_from_timestamp(end), {statistic_id}, "hour", None, {"change", "state"})
         except Exception as err:  # noqa: BLE001 - gas figures are optional; heating must go on
             _LOGGER.warning("Could not read statistics for %s: %s", statistic_id, err)
-            return {}
+            return None
         out: dict[float, tuple] = {}
         for row in result.get(statistic_id, []):
             begin = row["start"]
@@ -434,6 +437,8 @@ class SmartHeatingCoordinator:
         start = dt_util.start_of_local_day(dt_util.utc_from_timestamp(now) - timedelta(days=BACKFILL_DAYS))
         start_ts = start.timestamp()
         meter = await self._hourly_statistics(self.gas.meter, start_ts, now)
+        read_ok = meter is not None
+        meter = meter or {}
         for begin, (change, state) in meter.items():
             self.energy.set_hour_gas(int(begin), change)
             if state is not None:
@@ -442,14 +447,35 @@ class SmartHeatingCoordinator:
                 if end.hour == 0 and end.minute == 0:
                     self._meter_midnight[end.date().isoformat()] = float(state)
         today = _local_date(now)
-        glow_days = {d: v for d, v in complete_days({b: c for b, (c, _) in meter.items()}, tz).items() if d != today}
-        for day, kwh in glow_days.items():
-            self.energy.set_gas(day, kwh, "glow")
+        candidates = [("glow", complete_days({b: c for b, (c, _) in meter.items()}, tz))]
         if self.gas.fallback_statistic:
             other = await self._hourly_statistics(self.gas.fallback_statistic, start_ts, now)
-            for day, kwh in complete_days({b: c for b, (c, _) in other.items()}, tz).items():
-                if day != today and day not in glow_days:
-                    self.energy.set_gas(day, kwh, "dcc")
+            read_ok = read_ok and other is not None
+            other = other or {}
+            candidates.append(("dcc", complete_days({b: c for b, (c, _) in other.items()}, tz)))
+        filed: set[str] = set()
+        for source, days in candidates:
+            for day, kwh in days.items():
+                if day == today or day in filed:
+                    continue
+                rec = self.energy.days.get(day)
+                if not plausible_gas(rec, kwh):
+                    _LOGGER.debug("Ignoring %s gas for %s: %.2f kWh can't be complete", source, day, kwh)
+                    continue
+                if rec is not None and rec.gas_source == "live" and kwh < rec.gas_kwh - 0.05:
+                    # The meter had already counted more than this on the day: this data is short
+                    _LOGGER.debug("Ignoring %s gas for %s: %.2f kWh < %.2f measured", source, day, kwh, rec.gas_kwh)
+                    continue
+                self.energy.set_gas(day, kwh, source)
+                filed.add(day)
+        # Days filed earlier from statistics that no longer stand up (e.g. zero padding): back to
+        # null. Only when the statistics were actually read: a recorder hiccup clears nothing.
+        if not read_ok:
+            return
+        first = _local_date(start_ts)
+        for day, rec in self.energy.days.items():
+            if first <= day < today and day not in filed and rec.gas_source in ("glow", "dcc"):
+                self.energy.clear_gas(day)
 
     def _gas_today(self, now: float) -> float | None:
         """Gas used so far today from the meter, or None if the meter can't say."""

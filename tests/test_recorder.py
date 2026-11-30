@@ -23,6 +23,6 @@ async def test_reads_real_recorder_statistics(recorder_mock, enable_custom_integ
     coord = entry.runtime_data
     out = await coord._hourly_statistics("sensor.glow_smart_meter_84cca847cc94_smart_meter_gas_import",
                                          time.time() - 86400, time.time())
-    assert out == {}
+    assert out == {}  # read fine, no rows yet (a failed read would be None)
     assert "Could not read statistics" not in caplog.text  # the call really ran, it didn't just fail quietly
     assert coord.energy_cache["today"]["source"] == "estimate"

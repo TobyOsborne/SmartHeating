@@ -187,3 +187,24 @@ def test_ledger_loads_the_old_days_only_format():
     led.track_hour(1_795_000_000, 60, True)
     again = EnergyLedger.from_dict(led.to_dict())
     assert again.to_dict() == led.to_dict() and again.hours[1_794_999_600].on_s == 60
+
+
+def test_placeholder_zero_days_are_not_real_gas():
+    from custom_components.smart_heating.energy import DayRecord, plausible_gas
+    heated = DayRecord(hours=1.5, tracked_s=86400)
+    assert not plausible_gas(heated, 0.0)  # boiler ran 1.5 h: 0 kWh is padding, not gas
+    assert not plausible_gas(heated, 0.14)
+    assert plausible_gas(heated, 20.5)
+    assert plausible_gas(DayRecord(hours=0.0, tracked_s=86400), 0.0)  # away, nothing on: a real 0
+    assert not plausible_gas(DayRecord(), 0.0)  # day not recorded: can't tell, so not a 0
+    assert not plausible_gas(None, 0.0)
+    assert plausible_gas(None, 18.0)
+
+
+def test_models_ignore_implausible_stored_days():
+    led = EnergyLedger()
+    for i, (h, out) in enumerate([(1, 12), (2, 10), (3, 8), (4, 6), (5, 4)]):
+        _day(led, f"2026-11-0{i + 1}", h, out, gas=4.0 + 6.5 * h)
+    _day(led, "2026-11-06", 1.5, 7, gas=0.0)  # stored before this fix
+    base, burn, n, learned = led.gas_model()
+    assert n == 5 and round(burn, 2) == 6.5
