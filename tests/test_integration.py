@@ -377,6 +377,32 @@ async def test_boost_in_manual_mode_switches_the_boiler(hass: HomeAssistant, fre
     assert {c.data["entity_id"]: c.data["temperature"] for c in climate_calls} == {"climate.trv_office": 30.0}
 
 
+async def test_auto_boost_opens_a_quiet_room_outside_the_profile(hass: HomeAssistant, freezer) -> None:
+    """1 Dec: Living Room profile, Office boosted, its thermometer silent since 03:13 at 12.3°.
+    The boost was stored but the Office radiator stayed shut."""
+    _world(hass, office=12.3)
+    hass.states.async_set("sensor.thermostat_living_room_temperature", "25.0")  # primary warm
+    freezer.tick(timedelta(hours=7))  # no thermometer reports for 7 h
+    await _setup(hass)
+    coord = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    await hass.services.async_call(DOMAIN, "set_profile", {"profile": "Living Room"}, blocking=True)
+    switch_on = async_mock_service(hass, "switch", "turn_on")
+    climate_calls = async_mock_service(hass, "climate", "set_temperature")
+    await coord.async_set_dry_run(False)
+    freezer.tick(timedelta(minutes=11))
+    await hass.services.async_call(DOMAIN, "recalculate", {}, blocking=True)
+    assert switch_on == []  # nothing wanted yet
+    climate_calls.clear()
+
+    await hass.services.async_call(DOMAIN, "boost", {"zone": "Office", "target": 25, "minutes": 60},
+                                   blocking=True)
+    assert [c.data["entity_id"] for c in switch_on] == ["switch.boiler"]
+    assert {c.data["entity_id"]: c.data["temperature"] for c in climate_calls}.get("climate.trv_office") == 30.0
+    office = hass.states.get("sensor.smart_heating_office")
+    assert office.state == "boost" and office.attributes["target"] == 25 and office.attributes["boost"]
+    assert hass.states.get("binary_sensor.smart_heating_office_open").state == "on"
+
+
 async def test_boiler_notifications_can_be_turned_on(hass: HomeAssistant, freezer) -> None:
     _world(hass, office=17.0)
     await _setup(hass)

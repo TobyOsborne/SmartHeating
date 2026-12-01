@@ -44,7 +44,7 @@ from .seed import PI_COOLING, seed_config
 from .store import config_from_dict
 from . import panel, websocket
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 _LOGGER = logging.getLogger(__name__)
 

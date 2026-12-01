@@ -159,6 +159,49 @@ class EnergyLedger:
         if rec is not None:
             rec.gas_kwh = kwh
 
+    def rebuild_from_history(self, changes: list[tuple[float, bool]], end: float, tz: tzinfo) -> None:
+        """Fill in boiler time from the recorder's history of the boiler switch.
+
+        Live tracking only counts what it saw: a restart or reload loses the time HA (or this
+        integration) wasn't running, and the hours it straddles stop counting as recorded, so the
+        runs in them drop out of the burn-rate model. ``changes`` is the switch's history up to
+        ``end``, oldest first, as (time, on); the first entry is the state at the start of the
+        window. Every local day and clock hour from then on is rebuilt. Figures are only
+        ever raised, never lowered, so a value already shown (a total_increasing sensor) can't
+        go backwards.
+        """
+        if not changes:
+            return
+        covered = changes[0][0]
+        spells = on_spells(changes, end)
+
+        def on_between(a: float, b: float) -> float:
+            return sum(max(0.0, min(b, f) - max(a, s)) for s, f, _ in spells)
+
+        day = datetime.fromtimestamp(covered, tz).date()
+        while True:
+            midnight = datetime.combine(day, time(0), tz).timestamp()
+            if midnight >= end:
+                break
+            nxt = datetime.combine(day + timedelta(days=1), time(0), tz).timestamp()
+            date = day.isoformat()
+            day += timedelta(days=1)
+            if nxt <= covered:
+                continue
+            begin, stop = max(midnight, covered), min(nxt, end)  # history may start part-way through a day
+            rec = self.day(date)
+            rec.hours = max(rec.hours, on_between(begin, stop) / 3600)
+            rec.runs = max(rec.runs, sum(1 for s, _, began in spells if began and begin <= s < stop))
+            rec.tracked_s = max(rec.tracked_s, stop - begin)
+
+        h = int(math.ceil(covered / 3600)) * 3600
+        while h < end:
+            stop = min(h + 3600, end)
+            rec = self.hour(h)
+            rec.on_s = max(rec.on_s, on_between(h, stop))
+            rec.tracked_s = max(rec.tracked_s, stop - h)
+            h += 3600
+
     # ---------------------------------------------------------------- models
 
     def burn_model(self) -> dict | None:
@@ -281,6 +324,27 @@ class EnergyLedger:
         return cls({d: DayRecord(**{k: v for k, v in r.items() if k in dn}) for d, r in data["days"].items()},
                    {int(h): HourRecord(**{k: v for k, v in r.items() if k in hn})
                     for h, r in data.get("hours", {}).items()})
+
+
+def on_spells(changes: list[tuple[float, bool]], end: float) -> list[tuple[float, float, bool]]:
+    """(start, finish, began_here) for each spell the boiler was on, from time-ordered (time, on).
+
+    The first entry is the state at the start of the window, so a spell already running then
+    has ``began_here`` False (it started earlier). A spell still running is cut at ``end``.
+    """
+    spells = []
+    since: float | None = None
+    began = False
+    for i, (t, on) in enumerate(changes):
+        t = min(t, end)
+        if on and since is None:
+            since, began = t, i > 0
+        elif not on and since is not None:
+            spells.append((since, t, began))
+            since = None
+    if since is not None and since < end:
+        spells.append((since, end, began))
+    return [sp for sp in spells if sp[1] > sp[0]]
 
 
 def complete_days(hourly: dict[float, float], tz: tzinfo) -> dict[str, float]:

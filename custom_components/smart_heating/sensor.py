@@ -97,8 +97,8 @@ class ZoneSensor(SmartHeatingEntity, SensorEntity):
         d = c.decision
         if not d:
             return None
-        if any(o.zone == self.zone for o in c.runtime.overrides):
-            return "boost"
+        # What the zone is actually doing: "boost" only while a boost is heating it (or waiting for
+        # the boiler); a boosted zone at its target shows "satisfied". See the "boost" attribute.
         return d.zone_states.get(self.zone, "idle")
 
     @property
@@ -118,7 +118,12 @@ class ZoneSensor(SmartHeatingEntity, SensorEntity):
                 for i, e in enumerate(profile.priority):
                     if e.zone == self.zone:
                         target, position = e.target, i + 1
+        boost = next((o for o in c.runtime.overrides if o.zone == self.zone), None)
+        if boost is not None and boost.target is not None:
+            target = boost.target
         return {"temperature": reading.temp, "target": target, "list_position": position,
+                "boost": boost is not None,
+                "boost_expires_at": boost.expires_at if boost else None,
                 "radiators": zone.radiators, "thermometer": zone.thermometer,
                 "minimum": zone.minimum,
                 "ignored_readings": (f.rejected if (f := c.filters.get(zone.thermometer)) else 0),
@@ -136,7 +141,7 @@ class BoilerHoursSensor(_EnergySensor):
     _attr_device_class = SensorDeviceClass.DURATION
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
     _attr_native_unit_of_measurement = UnitOfTime.HOURS
-    _attr_suggested_display_precision = 1
+    _attr_suggested_display_precision = 2  # 0.01 h ≈ 36 s; at 1 decimal 13.8 min showed as 12 min
 
     def __init__(self, coord) -> None:
         super().__init__(coord, "boiler_hours_today")
@@ -144,6 +149,12 @@ class BoilerHoursSensor(_EnergySensor):
     @property
     def native_value(self) -> float | None:
         return self._e().get("today", {}).get("hours")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        today = self._e().get("today", {})
+        hours = today.get("hours")
+        return {"minutes": round(hours * 60, 1) if hours is not None else None, "runs": today.get("runs")}
 
 
 class CostTodaySensor(_EnergySensor):

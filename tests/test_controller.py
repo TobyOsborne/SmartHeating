@@ -187,7 +187,7 @@ def test_faulty_trv_left_out_of_plan_and_capacity():
 def test_primary_thermometer_offline_stops_boiler_and_notifies_once():
     cfg = seed_config()
     inp = make_inputs(cfg, COLD)
-    inp.readings["Office"] = Reading(17.0, NOW - 4 * 3600)  # silent for longer than the quiet limit
+    inp.readings["Office"] = Reading(17.0, NOW - 4 * 3600, live=False)  # unavailable for longer than the limit
     d, state = tick(cfg, inp)
     assert not d.boiler_on
     assert [n.kind for n in d.notifications] == ["sensor_offline"]
@@ -201,6 +201,18 @@ def test_quiet_thermometer_is_fine_while_its_room_is_not_heating():
     inp.readings["Office"] = Reading(19.0, NOW - 2 * 3600)  # unchanged for 2 h: no reports
     d, _ = tick(cfg, inp)
     assert d.zone_states["Office"] != "offline" and d.notifications == []
+
+
+def test_thermometer_still_showing_a_value_stays_online_through_a_long_quiet_spell():
+    """1 Dec: the Office held 12.3° from 03:13 to 10:52 with no report; it wasn't offline."""
+    cfg = seed_config()
+    inp = make_inputs(cfg, COLD)
+    inp.readings["Office"] = Reading(17.0, NOW - 7 * 3600)
+    d, _ = tick(cfg, inp)
+    assert d.boiler_on and d.zone_states["Office"] == "heating" and d.notifications == []
+    inp.readings["Office"] = Reading(17.0, NOW - 25 * 3600)  # a whole day without a word: dead
+    d, _ = tick(cfg, inp)
+    assert not d.boiler_on and d.zone_states["Office"] == "offline"
 
 
 def test_silent_thermometer_while_heating_counts_from_when_heating_started():
@@ -392,3 +404,85 @@ def test_minimum_uses_hysteresis_and_skips_open_windows():
     assert "Kitchen" not in d.open  # within hysteresis
     d, _ = tick(cfg, make_inputs(cfg, COLD | {"Kitchen": 12.0}, windows={"Kitchen": True}), st)
     assert "Kitchen" not in d.open
+
+
+def test_profile_switch_and_boiler_start_in_one_tick_opens_quiet_room_below_minimum():
+    """1 Dec 10:00: Night -> Living Room and the boiler started in the same tick. The Office
+    (12.3°, minimum 13°, not in the profile) had last reported at 03:13 and stayed closed."""
+    cfg = _with_minimums(seed_config(), Office=13)
+    cfg.profiles["Living Room"].spare_heat = SpareHeat.PRIMARY_ONLY
+    temps = COLD | {"Living Room": 14.0, "Office": 12.3}
+    # The tick before: another profile (Night in the house), primary warm, boiler off
+    before, st = tick(cfg, make_inputs(cfg, COLD | {"Office": 12.3, "Bathroom": 20.0}, profile="Bathroom"))
+    assert not before.boiler_on
+    inp = make_inputs(cfg, temps, profile="Living Room")
+    inp.readings["Office"] = Reading(12.3, NOW - 7 * 3600)
+    d, st = tick(cfg, inp, st)
+    assert d.boiler_on
+    assert "Office" in d.open and d.zone_states["Office"] == "minimum"
+    assert d.radiator_reasons["Office"] == "minimum: Office 12.3° below its 13° minimum"
+    # ...and it is re-evaluated on the next ticks while the boiler runs
+    inp = make_inputs(cfg, temps, profile="Living Room", boiler_on=True, boiler_changed=NOW,
+                      open_=d.open, now=NOW + 60)
+    d, st = tick(cfg, inp, st)
+    assert "Office" in d.open
+
+
+# ------------------------------------------------------------ boosts in Auto
+
+
+def _auto_boost(zone, target, profile="Living Room"):
+    return [Override(zone, target=target, position=0, expires_at=NOW + 3600, profile=profile)]
+
+
+@pytest.mark.parametrize("spare", list(SpareHeat))
+def test_auto_boost_on_zone_outside_the_profile_opens_it_in_every_spare_heat_mode(spare):
+    cfg = seed_config()
+    cfg.profiles["Living Room"].spare_heat = spare
+    temps = COLD | {"Living Room": 14.0, "Office": 12.3}
+    d, _ = tick(cfg, make_inputs(cfg, temps, profile="Living Room", overrides=_auto_boost("Office", 25.0)))
+    assert d.boiler_on and "Office" in d.open
+    assert d.zone_states["Office"] == "boost"
+    assert d.radiator_reasons["Office"] == "boost: Office below 25°"
+    assert "boosting Office 12.3° → 25°" in d.reason
+
+
+def test_auto_boost_starts_the_boiler_when_the_primary_is_warm_and_stops_at_target():
+    cfg = seed_config()
+    goal = cfg.profiles["Living Room"].goal
+    warm = COLD | {"Living Room": goal + 1, "Office": 12.3}
+    d, st = tick(cfg, make_inputs(cfg, warm, profile="Living Room", overrides=_auto_boost("Office", 15.0)))
+    assert d.boiler_on and "Office" in d.open
+    assert d.zone_states["Living Room"] == "satisfied"
+    # Office reaches its boost target: boiler off (it has run its minimum) and the radiator closes
+    done = warm | {"Office": 15.0}
+    d, st = tick(cfg, make_inputs(cfg, done, profile="Living Room", boiler_on=True, open_=d.open,
+                                  overrides=_auto_boost("Office", 15.0)), st)
+    assert not d.boiler_on and "Office" not in d.open
+    assert d.zone_states["Office"] == "satisfied"
+
+
+def test_auto_boost_waits_for_the_boiler_minimum_off_time():
+    cfg = seed_config()
+    warm = COLD | {"Living Room": 25.0, "Office": 12.3}
+    d, _ = tick(cfg, make_inputs(cfg, warm, profile="Living Room", boiler_changed=NOW - 60,
+                                 overrides=_auto_boost("Office", 15.0)))
+    assert not d.boiler_on and "minimum off time" in d.reason
+    assert d.zone_states["Office"] == "boost"
+
+
+def test_auto_boost_made_under_another_profile_does_nothing():
+    cfg = seed_config()
+    warm = COLD | {"Living Room": 25.0, "Office": 12.3}
+    d, _ = tick(cfg, make_inputs(cfg, warm, profile="Living Room",
+                                 overrides=_auto_boost("Office", 15.0, profile="Night")))
+    assert not d.boiler_on and "Office" not in d.open
+
+
+def test_reason_says_overrun_when_primary_is_above_goal_but_still_heating():
+    cfg = seed_config()
+    goal = cfg.profiles["Living Room"].goal
+    temps = COLD | {"Living Room": goal + 0.2}
+    d, _ = tick(cfg, make_inputs(cfg, temps, profile="Living Room", boiler_on=True))
+    assert d.boiler_on
+    assert d.reason == f"Living Room {goal + 0.2:.1f}°, heating to {goal:g}° + 0.3° overrun"

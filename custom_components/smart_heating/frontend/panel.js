@@ -33,7 +33,8 @@ const SETTINGS = [
   ["Comfort & safety", [
     ["goal_band", "Goal band (±)", "°C", 1], ["frost_temp", "Frost protection below", "°C", 1],
     ["frost_release", "Frost release above", "°C", 1], ["sensor_stale_s", "Offline if silent while heating", "min", 60],
-    ["sensor_quiet_s", "Offline if silent otherwise", "h", 3600],
+    ["sensor_silent_s", "Offline if silent otherwise", "h", 3600],
+    ["sensor_quiet_s", "Offline if unavailable for", "h", 3600],
     ["all_satisfied_notify_s", "All-warm notice after", "min", 60],
   ]],
 ];
@@ -289,8 +290,8 @@ class SmartHeatingPanel extends HTMLElement {
     const t = this._targets();
     const order = p ? [p.primary_zone, ...p.priority.map((e) => e.zone).filter((z) => z !== p.primary_zone)] : [];
     const rest = Object.keys(D.zones).filter((z) => !order.includes(z));
-    // In Auto only the primary room starts the boiler, so a boost can only steer a run already going.
-    const canBoost = rt.mode === "manual" || (rt.mode === "auto" && dec.boiler_on);
+    // A boost below its target opens that room's radiators and runs the boiler, in Auto and Manual.
+    const canBoost = rt.mode === "manual" || rt.mode === "auto";
     const zoneRow = (z) => {
       const info = D.zones[z], tt = t[z] || {}, b = canBoost ? this._boost[z] : null;
       const zr = (D.config.zones.find((x) => x.name === z) || { radiators: [] }).radiators;
@@ -330,8 +331,7 @@ class SmartHeatingPanel extends HTMLElement {
         <div class="sub caprow"><span>Open capacity <b>${num(cap, 2)} kW</b></span><span>Boiler needs <b>${num(need, 2)} kW</b></span></div>
         <div class="facts"><span>Flow ${num(D.flow_temp, 0)}°C</span><span>Outside ${num(D.outdoor)}°C</span>${p ? `<span>Spare heat: ${esc((SPARE.find((s) => s[0] === p.spare_heat) || [])[1] || p.spare_heat)}</span>` : ""}</div>
       </section>
-      <section class="card"><h2>Rooms</h2>${canBoost ? "" : `<p class="hint">${rt.mode === "auto"
-          ? "Boost is available while the boiler is running, or in Manual mode." : "Boost is available in Auto (while the boiler is running) and Manual mode."}</p>`}${order.map(zoneRow).join("")}
+      <section class="card"><h2>Rooms</h2>${canBoost ? "" : `<p class="hint">Boost is available in Auto and Manual mode.</p>`}${order.map(zoneRow).join("")}
         ${rest.length ? `<h3>Not in this profile</h3>${rest.map(zoneRow).join("")}` : ""}</section>
       <section class="card"><h2>Radiators</h2>${rads.map(([n, r]) => `<div class="row">
           <span class="dot ${r.open ? "open" : ""}"></span>

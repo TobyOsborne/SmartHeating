@@ -208,3 +208,61 @@ def test_models_ignore_implausible_stored_days():
     _day(led, "2026-11-06", 1.5, 7, gas=0.0)  # stored before this fix
     base, burn, n, learned = led.gas_model()
     assert n == 5 and round(burn, 2) == 6.5
+
+
+# ------------------------------------------------------------ boiler time from the recorder
+
+
+def _ts(hh, mm=0, ss=0, day=30):
+    return datetime(2026, 11, day, hh, mm, ss, tzinfo=LONDON).timestamp()
+
+
+def test_rebuild_restores_runs_lost_to_restarts():
+    """30 Nov: runs 10:00:00-10:26:47 and 15:26-15:40, with restarts/reloads in between that
+    reset the live count. The day's real total is about 0.68 h."""
+    led = EnergyLedger()
+    led.add_tracked("2026-11-30", 3600)
+    led.add_runtime("2026-11-30", 0.23 * 3600)  # what live tracking had left after the reloads
+    led.add_run("2026-11-30")
+    changes = [(_ts(0), False), (_ts(10), True), (_ts(10, 26, 47), False), (_ts(15, 26), True),
+               (_ts(15, 40), False)]
+    led.rebuild_from_history(changes, end=_ts(16), tz=LONDON)
+    rec = led.days["2026-11-30"]
+    assert round(rec.hours, 3) == round((26 * 60 + 47 + 14 * 60) / 3600, 3)  # 0.68 h
+    assert rec.runs == 2
+    assert rec.tracked_s == 16 * 3600
+    # Hours: 10:00 holds the first run, 15:00 the second, and every hour counts as recorded
+    assert led.hours[int(_ts(10))].on_s == 26 * 60 + 47
+    assert led.hours[int(_ts(15))].on_s == 14 * 60
+    assert led.hours[int(_ts(12))].on_s == 0 and led.hours[int(_ts(12))].tracked_s == 3600
+
+
+def test_rebuild_counts_a_run_still_going_and_never_lowers_figures():
+    led = EnergyLedger()
+    led.add_runtime("2026-11-30", 2 * 3600)  # more than history shows: keep it
+    changes = [(_ts(0), False), (_ts(15, 26), True)]
+    led.rebuild_from_history(changes, end=_ts(15, 56), tz=LONDON)
+    assert led.days["2026-11-30"].hours == 2.0
+    assert led.days["2026-11-30"].runs == 1
+    led2 = EnergyLedger()
+    led2.rebuild_from_history(changes, end=_ts(15, 56), tz=LONDON)
+    assert led2.days["2026-11-30"].hours == 0.5  # the running spell up to now
+
+
+def test_rebuild_splits_a_run_over_midnight_and_covers_part_days_from_where_history_starts():
+    led = EnergyLedger()
+    # History starts at 22:00 on the 29th, part-way through that day
+    changes = [(_ts(22, day=29), False), (_ts(23, 30, day=29), True), (_ts(0, 30), False)]
+    led.rebuild_from_history(changes, end=_ts(8), tz=LONDON)
+    early = led.days["2026-11-29"]
+    assert early.hours == 0.5 and early.runs == 1 and early.tracked_s == 2 * 3600  # not a full day
+    rec = led.days["2026-11-30"]
+    assert rec.hours == 0.5 and rec.runs == 0  # the run began the day before
+    assert led.hours[int(_ts(23, day=29))].on_s == 1800  # hours from 22:00 on are rebuilt
+
+
+def test_rebuild_with_a_run_already_going_at_the_window_start():
+    led = EnergyLedger()
+    changes = [(_ts(0), True), (_ts(0, 15), False)]
+    led.rebuild_from_history(changes, end=_ts(1), tz=LONDON)
+    assert led.days["2026-11-30"].hours == 0.25 and led.days["2026-11-30"].runs == 0

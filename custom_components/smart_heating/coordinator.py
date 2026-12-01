@@ -78,6 +78,7 @@ class GasSources:
 
 
 BACKFILL_DAYS = 14
+HISTORY_DAYS = 7  # boiler time rebuilt from the recorder at startup (it keeps 10 days by default)
 GAS_REFRESH_DELAY_S = 300  # the recorder writes each hour's statistic just after the hour
 
 
@@ -161,7 +162,43 @@ class SmartHeatingCoordinator:
         self._track_entities()
         self._unsubs.append(self.hass.bus.async_listen(
             "mobile_app_notification_action", self._handle_notification_action))
+        await self._rebuild_boiler_time(time.time())
         await self.async_tick()
+
+    async def _boiler_history(self, start: float, end: float) -> list[tuple[float, bool]] | None:
+        """The boiler switch's on/off history, oldest first, starting with its state at ``start``.
+
+        None if the recorder isn't there or can't be read.
+        """
+        if "recorder" not in self.hass.config.components:
+            return None
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import state_changes_during_period
+
+        try:
+            result = await get_instance(self.hass).async_add_executor_job(
+                lambda: state_changes_during_period(
+                    self.hass, dt_util.utc_from_timestamp(start), dt_util.utc_from_timestamp(end),
+                    self.boiler, no_attributes=True, include_start_time_state=True))
+        except Exception as err:  # noqa: BLE001 - boiler history is a nicety; heating must go on
+            _LOGGER.warning("Could not read the history of %s: %s", self.boiler, err)
+            return None
+        return [(max(st.last_changed.timestamp(), start), st.state == STATE_ON)
+                for st in result.get(self.boiler, [])]
+
+    async def _rebuild_boiler_time(self, now: float) -> None:
+        """Rebuild recent boiler time from the recorder, so a restart or reload loses no runs."""
+        start = dt_util.start_of_local_day(
+            dt_util.utc_from_timestamp(now) - timedelta(days=HISTORY_DAYS)).timestamp()
+        changes = await self._boiler_history(start, now)
+        if changes:
+            self.energy.rebuild_from_history(changes, now, dt_util.DEFAULT_TIME_ZONE)
+            # Live tracking carries on from here, without counting this stretch again
+            self._energy_t = now
+            self._energy_boiler = changes[-1][1]
+            rec = self.energy.days.get(_local_date(now))
+            _LOGGER.debug("Boiler time today rebuilt from history: %.2f h over %d runs",
+                          rec.hours if rec else 0.0, rec.runs if rec else 0)
 
     async def async_stop(self) -> None:
         for unsub in self._unsubs:
@@ -170,6 +207,7 @@ class SmartHeatingCoordinator:
         if self._soon_unsub:
             self._soon_unsub()
             self._soon_unsub = None
+        await self.async_save()  # the ledger and learning are otherwise saved hourly
 
     def _track_entities(self) -> None:
         watched = [z.thermometer for z in self.config.zones.values()] + [self.boiler, self.flow_source]
@@ -272,7 +310,7 @@ class SmartHeatingCoordinator:
         filt = self.filters.setdefault(entity_id, ReadingFilter())
         if temp is None:
             # unavailable/unknown: keep the last good value; staleness decides when it's offline
-            return Reading(*filt.good) if filt.good else Reading(None, None)
+            return Reading(*filt.good, live=False) if filt.good else Reading(None, None, live=False)
         before = filt.rejected
         good = filt.feed(temp, reported)
         if filt.rejected != before:
@@ -548,7 +586,7 @@ class SmartHeatingCoordinator:
             today_info = {**self.energy.estimate_day(hours, rate, standing), "source": "estimate"}
         bm = self.energy.burn_model()
         return {
-            "today": {"date": date, **today_info},
+            "today": {"date": date, **today_info, "runs": today.runs if today else 0},
             "forecast": self.energy.forecast(temps, rate, standing),
             "gas_model": {"base_kwh": round(base, 1), "burn_kw": round(burn, 2), "days": gas_days, "learned": learned,
                           "method": method, "runs": bm["runs"] if bm else 0,

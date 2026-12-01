@@ -82,7 +82,10 @@ class Settings:
     frost_release: float = 1.0  # frost heating stops at frost_temp + this
     goal_band: float = 0.3  # boiler on below goal - band, off at goal + band
     sensor_stale_s: float = 2700  # while its radiators are heating: no report this long since heating began = offline
-    sensor_quiet_s: float = 10800  # otherwise: thermometers only report on change, so allow long quiet spells
+    sensor_quiet_s: float = 10800  # unavailable/unknown this long (last good value kept meanwhile) = offline
+    # Still showing a value but silent this long = offline. Thermometers only report on change, so a
+    # cold, closed-off room can hold one reading for most of a night (the Office went 7 h on 1 Dec).
+    sensor_silent_s: float = 86400
     safety_runtime_s: float = 3 * 3600
     all_satisfied_notify_s: float = 900
     open_temp: float = 30.0
@@ -109,6 +112,7 @@ class Config:
 class Reading:
     temp: float | None
     updated: float | None  # when the sensor last reported
+    live: bool = True  # the entity shows a number now (False: unavailable/unknown, last good value kept)
 
 
 @dataclass

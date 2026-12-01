@@ -11,6 +11,8 @@ Rules (see the proposal, "Control algorithm"):
 - Radiators are open (30°) or closed (5°); a radiator counts once toward
   capacity however many zones want it.
 - Any zone under the frost temperature is heated in every mode, Off included.
+- A boosted zone below its target opens its radiators and wants the boiler, in
+  any profile, until it reaches the target or the boost ends.
 """
 
 from __future__ import annotations
@@ -92,20 +94,24 @@ def apply_overrides(profile: Profile, overrides: list[Override], now: float) -> 
 def _zone_temp(inputs: Inputs, zone: str, settings, radiators: list[str] | None = None) -> float | None:
     """A zone's reading, or None when its thermometer counts as offline.
 
-    Thermometers report on change, so a quiet room can go hours without a report. A
-    thermometer only counts as offline when it has been silent for ``sensor_quiet_s``, or
-    when its room is being heated and it has said nothing for ``sensor_stale_s`` since the
-    heating started (a heated room changes, so silence then means trouble).
+    Thermometers report on change, so a quiet room can go hours without a report: a cold,
+    closed-off room can hold one reading all night. A thermometer that still shows a value
+    only counts as offline after ``sensor_silent_s``; one that is unavailable/unknown (its
+    last good value kept meanwhile) after ``sensor_quiet_s``. While its room is being heated
+    it is offline once it has said nothing for ``sensor_stale_s`` since the heating started
+    there (a heated room changes, so silence then means trouble).
     """
     r = inputs.readings.get(zone)
     if r is None or r.temp is None or r.updated is None:
         return None
     silent = inputs.now - r.updated
-    if silent > settings.sensor_quiet_s:
+    if silent > (settings.sensor_silent_s if r.live else settings.sensor_quiet_s):
         return None
-    heating = inputs.boiler_on and any(inputs.radiator_open.get(x, False) for x in (radiators or []))
-    if heating and inputs.now - max(r.updated, inputs.boiler_changed) > settings.sensor_stale_s:
-        return None
+    open_rads = [x for x in (radiators or []) if inputs.radiator_open.get(x, False)]
+    if inputs.boiler_on and open_rads:
+        began = max([inputs.boiler_changed] + [inputs.radiator_changed.get(x, 0.0) for x in open_rads])
+        if inputs.now - max(r.updated, began) > settings.sensor_stale_s:
+            return None
     return r.temp
 
 
@@ -200,16 +206,36 @@ def tick(config: Config, inputs: Inputs, state: State | None = None) -> tuple[De
                        f"{primary.name} thermometer offline", notes)
     state.offline_notified = False
 
-    # 1. Boiler demand (primary zone only); an open window in the primary zone stops it
+    # 1. Boiler demand: the primary zone (an open window there stops it), frost, and boosts
     band = s.goal_band
     window_primary = inputs.windows.get(primary.name, False)
-    want_on = (p_temp < profile.goal - band) or (inputs.boiler_on and p_temp < profile.goal + band)
+    primary_demand = (p_temp < profile.goal - band) or (inputs.boiler_on and p_temp < profile.goal + band)
     if window_primary:
-        want_on = False
-    if frost_open:
-        want_on = True
-    demand = want_on
-    want_on = _respect_boiler_times(config, inputs, want_on)
+        primary_demand = False
+
+    # Boosts on other zones, whatever the profile and its spare-heat mode: a boosted zone below its
+    # target wants the boiler and opens its radiators until it reaches the target or the boost ends.
+    # (A boost on the primary zone just raises the goal: apply_overrides did that.)
+    boosting: list[tuple[str, float, float]] = []  # (zone, temp, target)
+    boosted: set[str] = set()
+    for o in _live_boosts(config, inputs):
+        if o.zone == primary.name:
+            continue
+        zone = config.zones[o.zone]
+        boosted.add(zone.name)
+        target = _boost_target(config, config.profiles[inputs.profile], o)
+        t = temps[zone.name]
+        if t is None:
+            zone_states[zone.name] = "offline"
+        elif inputs.windows.get(zone.name, False):
+            zone_states[zone.name] = "window"
+        elif _satisfied(state, f"boost:{zone.name}", t, target, zone.hysteresis):
+            zone_states[zone.name] = "satisfied"
+        else:
+            boosting.append((zone.name, t, target))
+
+    demand = primary_demand or bool(frost_open) or bool(boosting)
+    want_on = _respect_boiler_times(config, inputs, demand)
     held_off = demand and not want_on
     held_on = want_on and not demand
 
@@ -225,26 +251,40 @@ def tick(config: Config, inputs: Inputs, state: State | None = None) -> tuple[De
         open_set |= set(primary_rads)
         for r in primary_rads:
             reasons.setdefault(r, f"primary zone {primary.name}")
-        if held_off:
-            zone_states[primary.name] = "waiting"
-            left = max(0, s.min_off_s - (now - inputs.boiler_changed)) / 60
-            reason = (f"{primary.name} {p_temp:.1f}° below {profile.goal:g}° goal; "
-                      f"boiler resting for its minimum off time ({left:.0f} min left)")
-        elif held_on:
+        if not primary_demand:
             zone_states[primary.name] = "satisfied"
-            reason = (f"{primary.name} {p_temp:.1f}° at {profile.goal:g}° goal; "
-                      f"boiler finishing its minimum run time")
+            reason = f"{primary.name} {p_temp:.1f}° at {profile.goal:g}° goal"
         else:
-            zone_states[primary.name] = "heating" if want_on else "satisfied"
-            reason = (f"{primary.name} {p_temp:.1f}° below {profile.goal:g}° goal" if want_on
-                      else f"{primary.name} {p_temp:.1f}° at {profile.goal:g}° goal")
+            zone_states[primary.name] = "heating" if want_on else "waiting"
+            if p_temp < profile.goal:
+                reason = f"{primary.name} {p_temp:.1f}° below {profile.goal:g}° goal"
+            else:  # above the goal, running on to goal + band so the boiler doesn't short-cycle
+                reason = f"{primary.name} {p_temp:.1f}°, heating to {profile.goal:g}° + {band:g}° overrun"
+    for name, t, target in boosting:
+        reason += f"; boosting {name} {t:.1f}° → {target:g}°"
+    if state.frost_active:
+        reason += "; frost protection in " + ", ".join(sorted(state.frost_active))
+    if held_off:
+        left = max(0, s.min_off_s - (now - inputs.boiler_changed)) / 60
+        reason += f"; boiler resting for its minimum off time ({left:.0f} min left)"
+    elif held_on:
+        reason += "; boiler finishing its minimum run time"
+
+    # Boosted zones open first (the boiler is wanted for them, so it's on unless resting)
+    if want_on:
+        for name, _t, target in boosting:
+            zone_states[name] = "boost"
+            for r in _usable(config, inputs, config.zones[name].radiators):
+                if r not in open_set:
+                    open_set.add(r)
+                    reasons[r] = f"boost: {name} below {target:g}°"
 
     # 2a. Room minimums: whenever the boiler runs, rooms below their own minimum open first,
     #     coldest (furthest below) first, whatever the profile. They never start the boiler.
     if want_on:
         below = []
         for zone in config.zones.values():
-            if zone.minimum is None or zone.name == primary.name:
+            if zone.minimum is None or zone.name == primary.name or zone.name in boosted:
                 continue
             t = temps[zone.name]
             if inputs.windows.get(zone.name, False):
@@ -266,6 +306,8 @@ def tick(config: Config, inputs: Inputs, state: State | None = None) -> tuple[De
         fill = profile.spare_heat is SpareHeat.FILL_TO_MINIMUM
         for entry in profile.priority:
             zone = config.zones[entry.zone]
+            if zone.name in boosted:
+                continue  # handled above
             if not fill and not entry.buffer:
                 zone_states.setdefault(zone.name, "idle")
                 continue
@@ -289,8 +331,11 @@ def tick(config: Config, inputs: Inputs, state: State | None = None) -> tuple[De
                     reasons[r] = f"{'overflow' if fill else 'buffer'}: {zone.name} below {entry.target:g}°"
     else:
         for e in profile.priority:
-            zone_states.setdefault(e.zone, "idle")
+            if e.zone not in boosted:
+                zone_states.setdefault(e.zone, "idle")
         all_satisfied = False
+    for name in boosted:
+        zone_states.setdefault(name, "boost")  # boost waiting for the boiler
 
     # 3. "All overflow rooms at target" (fill mode only)
     if want_on and profile.spare_heat is SpareHeat.FILL_TO_MINIMUM and listed_zones and all_satisfied:
@@ -326,6 +371,13 @@ def tick(config: Config, inputs: Inputs, state: State | None = None) -> tuple[De
     return _finish(config, inputs, state, want_on, open_set, reasons, zone_states, room_temps, needed, reason, notes)
 
 
+def _live_boosts(config: Config, inputs: Inputs) -> list[Override]:
+    """Boosts still running: not expired, made under this profile (or any), on a known zone."""
+    return [o for o in inputs.overrides
+            if (o.expires_at is None or o.expires_at > inputs.now) and o.profile in (None, inputs.profile)
+            and o.zone in config.zones]
+
+
 def _boost_target(config: Config, profile: Profile, o: Override) -> float:
     """What a boosted zone heats to: the boost's own target, else the profile's, else its goal."""
     if o.target is not None:
@@ -347,9 +399,7 @@ def _manual(config, inputs, state, temps, frost_open, reasons, zone_states, room
     s = config.settings
     now = inputs.now
     profile = config.profiles[inputs.profile]
-    boosts = [o for o in inputs.overrides
-              if (o.expires_at is None or o.expires_at > now) and o.profile in (None, inputs.profile)
-              and o.zone in config.zones]
+    boosts = _live_boosts(config, inputs)
     current = {r for r, o in inputs.radiator_open.items() if o}
     users = current - state.manual_opened  # opened by hand or before Manual: never touched
     open_set = set(users) | frost_open

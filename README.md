@@ -18,7 +18,7 @@ and shows what it would do, but sends nothing to the boiler or the TRVs. Turn of
 | `switch.smart_heating_dry_run` | On = decide and display only |
 | `binary_sensor.smart_heating_boiler` | Whether the boiler should be on |
 | `binary_sensor.smart_heating_<radiator>_open` | Each radiator, with its reason and modelled kW |
-| `sensor.smart_heating_<zone>` | heating / satisfied / waiting / idle / window / frost / offline / boost |
+| `sensor.smart_heating_<zone>` | heating / satisfied / waiting / idle / window / frost / offline / boost / minimum (`boost` only while a boost is heating it; the `boost` attribute says whether one is set) |
 | `sensor.smart_heating_open_capacity` | Open radiator kW against the boiler minimum |
 | `sensor.smart_heating_reason` | Why the boiler is on or off, plus recent notifications |
 
@@ -83,7 +83,7 @@ The **Costs & flow** tab and four sensors:
 
 | Entity | Shows |
 | --- | --- |
-| `sensor.smart_heating_boiler_hours_today` | Boiler on-time today |
+| `sensor.smart_heating_boiler_hours_today` | Boiler on-time today (2 decimals; `minutes` and `runs` attributes) |
 | `sensor.smart_heating_heating_cost_today` | Estimated gas cost today (hot-water base + burn rate × boiler hours, at the meter's unit rate and standing charge) |
 | `sensor.smart_heating_heating_cost_next_7_days` | Forecast from boiler hours per degree-day and the weather forecast; `days` attribute per day |
 | `sensor.smart_heating_suggested_flow_temperature` | Lowest flow that lets the primary room's radiators hold its goal (from learned cooling and warm-up) |
@@ -129,10 +129,9 @@ charge and gas power, plus a fallback statistic (`bright_meter:gas_consumption`,
   target for that room, else the profile goal) opens its radiators and runs the boiler, with the
   usual minimum on/off times. When it reaches target or the boost ends, the radiators it opened
   close again, and the boiler goes off only if the boost turned it on.
-- **Boost in Auto only shows while the boiler runs.** In Auto only the primary room starts the
-  boiler, so a boost steers a run that is already going. The panel hides the button otherwise
-  (the `boost` service still works for automations). A boost with no target on a room outside
-  the profile now heats it to the profile goal rather than doing nothing.
+- **Boost in Auto only shows while the boiler runs.** *(Superseded in 0.7.2: a boost in Auto now
+  runs the boiler itself.)* A boost with no target on a room outside the profile now heats it to
+  the profile goal rather than doing nothing.
 - **Warm-up rate learns from each heating run.** It used to need the boiler on for a whole clock
   hour, which real 15–25 minute runs never managed. Now each run is used: the first 5 minutes are
   skipped while radiators heat up, then the room's temperature slope (with the cooling it would have
@@ -143,3 +142,23 @@ charge and gas power, plus a fallback statistic (`bright_meter:gas_consumption`,
 - **Notifications** (Settings → Notifications, both off by default): the boiler turning on or off
   (why, how long that run lasted, total today), and a daily summary at a chosen time (boiler time
   and runs today, estimated cost, tomorrow's forecast).
+
+## Fixes (0.7.2)
+
+- **Boost in Auto works in any profile.** A boosted room below its target opens its radiators and
+  runs the boiler (with the usual minimum on/off times), whatever the profile and its spare-heat
+  mode, until it reaches the target or the boost ends. Before, it only had an effect for rooms
+  in a buffer/fill profile while the boiler was already running. The Boost button now shows in
+  Auto at all times.
+- **Quiet thermometers aren't offline.** Thermometers report on change, so a cold, closed-off room
+  can hold one reading all night (the Office sat at 12.3° from 03:13 to 10:52). Such a room used
+  to count as offline after 3 h, so its minimum and boosts were skipped. Now a thermometer that
+  still shows a value is offline only after 24 h of silence (Settings → "Offline if silent
+  otherwise"); one that is unavailable keeps its last value for 3 h ("Offline if unavailable
+  for"). While a room is heated, silence for 45 min since its heating began still means offline.
+- **Boiler hours survive restarts and reloads.** At startup the last 7 days of boiler time
+  (per day and per clock hour, runs included) are rebuilt from the recorder's history of the
+  boiler switch, so runs before a restart, and the hours around it, still count towards today's
+  hours, cost and the burn-rate model. Figures are only ever raised, never lowered.
+- Reason text says "heating to 14.5° + 0.3° overrun" when the primary room is above its goal but
+  the boiler is running on through the band, rather than "14.7° below 14.5° goal".
